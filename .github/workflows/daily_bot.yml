@@ -1,0 +1,46 @@
+name: Proyecto Deriv Touch MTF - Paper Trading Diario
+
+on:
+  workflow_dispatch:
+    inputs:
+      riesgo_diario:
+        description: "Riesgo diario en USD (ej. 50)"
+        required: false
+        default: "50"
+      meta_diaria:
+        description: "Meta diaria en USD (ej. 50)"
+        required: false
+        default: "50"
+      max_session_hours:
+        description: "Duración máxima en horas (5.5 normal, ej. 0.15 para prueba rápida)"
+        required: false
+        default: "5.5"
+
+concurrency:
+  group: deriv-touch-mtf-daily
+  cancel-in-progress: false
+
+jobs:
+  run-bot:
+    runs-on: ubuntu-latest
+    timeout-minutes: 350
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Instalar dependencias
+        run: pip install -r requirements.txt
+
+      - name: Ejecutar bot MTF en modo simulado
+        env:
+          APPS_SCRIPT_URL: ${{ secrets.APPS_SCRIPT_URL }}
+          APPS_SCRIPT_SECRET: ${{ secrets.APPS_SCRIPT_SECRET }}
+          RIESGO_DIARIO: ${{ github.event.inputs.riesgo_diario || vars.RIESGO_DIARIO || '50' }}
+          META_DIARIA: ${{ github.event.inputs.meta_diaria || vars.META_DIARIA || '50' }}
+          MAX_SESSION_HOURS: ${{ github.event.inputs.max_session_hours || '5.5' }}
+        run: python main.py
