@@ -67,7 +67,10 @@ class DerivPublicClient:
 
     async def _read_loop(self) -> None:
         while not self._closing:
+            disconnect_reason: Exception = ConnectionError("Cierre limpio del servidor WebSocket")
             try:
+                if self.ws is None:
+                    raise ConnectionError("WebSocket no inicializado")
                 async for raw in self.ws:
                     msg = json.loads(raw)
                     req_id = msg.get("req_id")
@@ -88,30 +91,40 @@ class DerivPublicClient:
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                self._connected.clear()
-                for fut in self._pending.values():
-                    if not fut.done():
-                        fut.set_exception(exc)
-                self._pending.clear()
+                disconnect_reason = exc
 
-                if self._closing:
-                    return
+            self._connected.clear()
+            for fut in self._pending.values():
+                if not fut.done():
+                    fut.set_exception(disconnect_reason)
+            self._pending.clear()
 
-                logger.warning("WebSocket desconectado (%r). Reconectando en 3s...", exc)
-                await asyncio.sleep(3)
-                try:
-                    self.ws = await websockets.connect(self.url, ping_interval=25, ping_timeout=20)
-                    self._connected.set()
-                    logger.info(
-                        "Reconectado a Deriv WebSocket. Resuscribiendo %d mercados...",
-                        len(self._subscribed_symbols),
-                    )
-                    for sym in list(self._subscribed_symbols):
-                        await self.ws.send(json.dumps({"ticks": sym, "subscribe": 1}))
-                        await asyncio.sleep(0.08)
-                except Exception as rec_exc:
-                    logger.error("Error al reconectar: %r", rec_exc)
-                    await asyncio.sleep(5)
+            if self._closing:
+                return
+
+            try:
+                if self.ws is not None:
+                    await self.ws.close()
+            except Exception:
+                pass
+            self.ws = None
+
+            logger.warning("WebSocket desconectado (%r). Reconectando en 3s...", disconnect_reason)
+            await asyncio.sleep(3)
+            try:
+                self.ws = await websockets.connect(self.url, ping_interval=25, ping_timeout=20)
+                self._connected.set()
+                logger.info(
+                    "Reconectado a Deriv WebSocket. Resuscribiendo %d mercados...",
+                    len(self._subscribed_symbols),
+                )
+                for sym in list(self._subscribed_symbols):
+                    await self.ws.send(json.dumps({"ticks": sym, "subscribe": 1}))
+                    await asyncio.sleep(0.08)
+            except Exception as rec_exc:
+                logger.error("Error al reconectar: %r", rec_exc)
+                self.ws = None
+                await asyncio.sleep(5)
 
     async def _safe_tick_callback(self, symbol: str, price: float, epoch: int) -> None:
         try:
