@@ -131,7 +131,7 @@ class PaperTradingBot:
                             await self._close_active_trade(won=False)
 
                 # Cierre forzoso a las 6:00 AM CCS (1h antes del nuevo día 7:00 AM)
-                if not self.active_trade and datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS:
+                if not self.active_trade and not self.trade_lock.locked() and datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS:
                     if not self.risk.closed:
                         self.risk.closed = True
                         self.risk.close_reason = "FIN_JORNADA_6AM"
@@ -139,7 +139,7 @@ class PaperTradingBot:
                     self.stop_event.set()
 
                 # Fin del turno de 5.5h -> relevo al siguiente turno
-                if not self.active_trade and (now - self.session_start) >= max_secs:
+                if not self.active_trade and not self.trade_lock.locked() and (now - self.session_start) >= max_secs:
                     logger.info(
                         "Fin del bloque de %.1f horas. Guardando estado para el siguiente turno.",
                         config.MAX_SESSION_HOURS,
@@ -316,6 +316,10 @@ class PaperTradingBot:
             self.stop_event.set()
 
     async def _finalize_day(self) -> None:
+        # Esperar si aún se está enviando el gráfico/registro del último trade
+        async with self.trade_lock:
+            pass
+
         today = today_ccs_str()
         is_cutoff = datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS
 
