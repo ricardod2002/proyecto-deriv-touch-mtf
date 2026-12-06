@@ -128,7 +128,7 @@ class DerivPublicClient:
         payload["req_id"] = req_id
         fut = asyncio.get_running_loop().create_future()
         self._pending[req_id] = fut
-        await self.ws.send(json.dumps(payload))
+        await asyncio.wait_for(self.ws.send(json.dumps(payload)), timeout=timeout)
         return await asyncio.wait_for(fut, timeout=timeout)
 
     async def get_candles(self, symbol: str, count: int = config.CANDLE_LOOKBACK) -> List[dict]:

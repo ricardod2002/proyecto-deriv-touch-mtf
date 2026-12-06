@@ -149,7 +149,7 @@ def send_trade_to_sheets(payload: dict) -> dict:
     body = dict(payload)
     body["action"] = "log_trade"
     body["secret"] = config.APPS_SCRIPT_SECRET
-    resp = requests.post(config.APPS_SCRIPT_URL, json=body, timeout=30)
+    resp = requests.post(config.APPS_SCRIPT_URL, json=body, timeout=(10, 25))
     resp.raise_for_status()
     return resp.json()
 
@@ -158,7 +158,7 @@ def send_daily_summary_to_sheets(payload: dict) -> dict:
     body = dict(payload)
     body["action"] = "log_summary"
     body["secret"] = config.APPS_SCRIPT_SECRET
-    resp = requests.post(config.APPS_SCRIPT_URL, json=body, timeout=30)
+    resp = requests.post(config.APPS_SCRIPT_URL, json=body, timeout=(10, 25))
     resp.raise_for_status()
     return resp.json()
 
@@ -171,7 +171,7 @@ def get_daily_state(date_str: str) -> dict | None:
             "secret": config.APPS_SCRIPT_SECRET,
             "date": date_str,
         },
-        timeout=20,
+        timeout=(10, 15),
     )
     resp.raise_for_status()
     data = resp.json()
@@ -187,7 +187,7 @@ def save_daily_state(date_str: str, state: dict) -> dict:
             "date": date_str,
             "state": state,
         },
-        timeout=20,
+        timeout=(10, 15),
     )
     resp.raise_for_status()
     return resp.json()

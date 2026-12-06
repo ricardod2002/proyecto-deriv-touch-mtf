@@ -56,6 +56,8 @@ class PaperTradingBot:
         self.active_trade: Optional[ActivePaperTrade] = None
         self._opening_trade: bool = False
         self.trade_lock = asyncio.Lock()
+        self._pending_uploads: set[asyncio.Task] = set()
+        self._ticks_received: int = 0
         self.session_start = time.time()
         self.stop_event = asyncio.Event()
 
@@ -112,45 +114,50 @@ class PaperTradingBot:
         try:
             while not self.stop_event.is_set():
                 await asyncio.sleep(1.0)
-                now = time.time()
+                try:
+                    now = time.time()
 
-                # Latido informativo cada 30 minutos
-                if now - last_heartbeat >= 1800:
-                    last_heartbeat = now
-                    logger.info(
-                        "Bot MTF activo escaneando 10 mercados | Ops hoy: %d | P&L Diario: %.2f USD | Stop Piso: %.2f USD",
-                        self.risk.total_trades,
-                        self.risk.pnl_daily,
-                        self.risk.stop_floor,
-                    )
+                    # Latido informativo cada 15 minutos
+                    if now - last_heartbeat >= 900:
+                        last_heartbeat = now
+                        logger.info(
+                            "Bot MTF activo escaneando 10 mercados | Ticks: %d | Ops hoy: %d | P&L Diario: %.2f USD | Stop Piso: %.2f USD",
+                            self._ticks_received,
+                            self.risk.total_trades,
+                            self.risk.pnl_daily,
+                            self.risk.stop_floor,
+                        )
 
-                # Expiración de trade activo de 2 minutos sin tocar barrera -> PERDIDA
-                if self.active_trade and now >= self.active_trade.end_ts:
-                    async with self.trade_lock:
-                        if self.active_trade and time.time() >= self.active_trade.end_ts:
-                            await self._close_active_trade(won=False)
+                    # Expiración de trade activo de 2 minutos sin tocar barrera -> PERDIDA
+                    if self.active_trade and now >= self.active_trade.end_ts:
+                        async with self.trade_lock:
+                            if self.active_trade and time.time() >= self.active_trade.end_ts:
+                                await self._close_active_trade(won=False)
 
-                # Cierre forzoso a las 6:00 AM CCS (1h antes del nuevo día 7:00 AM)
-                if not self.active_trade and not self.trade_lock.locked() and datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS:
-                    if not self.risk.closed:
-                        self.risk.closed = True
-                        self.risk.close_reason = "FIN_JORNADA_6AM"
-                    logger.info("Son las 6:00 AM CCS (1h antes del nuevo día). Cerrando jornada.")
-                    self.stop_event.set()
+                    # Cierre forzoso a las 6:00 AM CCS (1h antes del nuevo día 7:00 AM)
+                    if not self.active_trade and not self.trade_lock.locked() and datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS:
+                        if not self.risk.closed:
+                            self.risk.closed = True
+                            self.risk.close_reason = "FIN_JORNADA_6AM"
+                        logger.info("Son las 6:00 AM CCS (1h antes del nuevo día). Cerrando jornada.")
+                        self.stop_event.set()
 
-                # Fin del turno de 5.5h -> relevo al siguiente turno
-                if not self.active_trade and not self.trade_lock.locked() and (now - self.session_start) >= max_secs:
-                    logger.info(
-                        "Fin del bloque de %.1f horas. Guardando estado para el siguiente turno.",
-                        config.MAX_SESSION_HOURS,
-                    )
-                    self.stop_event.set()
+                    # Fin del turno de 5.5h -> relevo al siguiente turno
+                    if not self.active_trade and not self.trade_lock.locked() and (now - self.session_start) >= max_secs:
+                        logger.info(
+                            "Fin del bloque de %.1f horas. Guardando estado para el siguiente turno.",
+                            config.MAX_SESSION_HOURS,
+                        )
+                        self.stop_event.set()
+                except Exception as exc:
+                    logger.exception("Error en _session_watcher (continuando): %s", exc)
         except asyncio.CancelledError:
             pass
 
     async def on_tick(self, symbol: str, price: float, epoch: int) -> None:
         if self.stop_event.is_set():
             return
+        self._ticks_received += 1
 
         # 1. Si hay una operación activa, monitorearla (máximo 1 operación a la vez)
         if self.active_trade is not None:
@@ -263,62 +270,112 @@ class PaperTradingBot:
             self.risk.stop_floor,
         )
 
-        img_b64 = await asyncio.to_thread(
-            generate_trade_chart_base64,
-            trade.signal.symbol,
-            trade.signal.direction,
-            trade.candles_snapshot,
-            trade.signal.ema20_1m,
-            trade.signal.htf_trend,
-            trade.signal.adx14,
-            trade.signal.macd_line,
-            trade.signal.macd_signal,
-            trade.signal.entry_price,
-            trade.quote.barrier_price,
-            trade.ticks,
-            won,
-            trade.attempt,
-            trade.stake,
-            pnl_trade,
-        )
+        pnl_daily_snapshot = self.risk.pnl_daily
+        risk_state_snapshot = self.risk.to_dict()
         ts_str = now_ccs_str()
-        img_name = f"{today_ccs_str()}_{trade.signal.symbol}_{trade.signal.direction}_{result_str}.png"
+        today_str = today_ccs_str()
 
-        try:
-            resp = await asyncio.to_thread(
-                send_trade_to_sheets,
-                {
-                    "timestamp": ts_str,
-                    "symbol": trade.signal.symbol,
-                    "direction": f"TOUCH {trade.signal.direction}",
-                    "attempt": trade.attempt,
-                    "stake": trade.stake,
-                    "barrier": f"{trade.quote.barrier_offset} ({trade.quote.barrier_price:.4f})",
-                    "result": result_str,
-                    "pnl_trade": pnl_trade,
-                    "pnl_daily": self.risk.pnl_daily,
-                    "image_base64": img_b64,
-                    "image_name": img_name,
-                },
+        # Enviar gráfico, registro y estado en segundo plano sin retener trade_lock
+        task = asyncio.create_task(
+            self._report_closed_trade(
+                trade=trade,
+                won=won,
+                pnl_trade=pnl_trade,
+                pnl_daily=pnl_daily_snapshot,
+                risk_state=risk_state_snapshot,
+                ts_str=ts_str,
+                today_str=today_str,
             )
-            logger.info("Registrado en Google Sheets: %s", resp)
-        except Exception as exc:
-            logger.error("Error enviando trade a Google Sheets: %s", exc)
-
-        try:
-            await asyncio.to_thread(save_daily_state, today_ccs_str(), self.risk.to_dict())
-        except Exception as exc:
-            logger.error("Error guardando estado diario: %s", exc)
+        )
+        self._pending_uploads.add(task)
+        task.add_done_callback(self._pending_uploads.discard)
 
         status = self.risk.check_day_status()
         if status.closed:
             logger.info("Día cerrado automáticamente: %s", status.reason)
             self.stop_event.set()
 
+    async def _report_closed_trade(
+        self,
+        trade: ActivePaperTrade,
+        won: bool,
+        pnl_trade: float,
+        pnl_daily: float,
+        risk_state: dict,
+        ts_str: str,
+        today_str: str,
+    ) -> None:
+        result_str = "GANADA" if won else "PERDIDA"
+        try:
+            img_b64 = await asyncio.wait_for(
+                asyncio.to_thread(
+                    generate_trade_chart_base64,
+                    trade.signal.symbol,
+                    trade.signal.direction,
+                    trade.candles_snapshot,
+                    trade.signal.ema20_1m,
+                    trade.signal.htf_trend,
+                    trade.signal.adx14,
+                    trade.signal.macd_line,
+                    trade.signal.macd_signal,
+                    trade.signal.entry_price,
+                    trade.quote.barrier_price,
+                    trade.ticks,
+                    won,
+                    trade.attempt,
+                    trade.stake,
+                    pnl_trade,
+                ),
+                timeout=30.0,
+            )
+        except Exception as exc:
+            logger.error("Error generando gráfica del trade: %s", exc)
+            img_b64 = ""
+
+        img_name = f"{today_str}_{trade.signal.symbol}_{trade.signal.direction}_{result_str}.png"
+
+        try:
+            resp = await asyncio.wait_for(
+                asyncio.to_thread(
+                    send_trade_to_sheets,
+                    {
+                        "timestamp": ts_str,
+                        "symbol": trade.signal.symbol,
+                        "direction": f"TOUCH {trade.signal.direction}",
+                        "attempt": trade.attempt,
+                        "stake": trade.stake,
+                        "barrier": f"{trade.quote.barrier_offset} ({trade.quote.barrier_price:.4f})",
+                        "result": result_str,
+                        "pnl_trade": pnl_trade,
+                        "pnl_daily": pnl_daily,
+                        "image_base64": img_b64,
+                        "image_name": img_name,
+                    },
+                ),
+                timeout=40.0,
+            )
+            logger.info("Registrado en Google Sheets: %s", resp)
+        except Exception as exc:
+            logger.error("Error enviando trade a Google Sheets: %s", exc)
+
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(save_daily_state, today_str, risk_state),
+                timeout=30.0,
+            )
+        except Exception as exc:
+            logger.error("Error guardando estado diario: %s", exc)
+
     async def _finalize_day(self) -> None:
-        # Esperar si aún se está enviando el gráfico/registro del último trade
-        async with self.trade_lock:
-            pass
+        # Esperar a que terminen los envíos pendientes a Sheets/Drive (máx 45s)
+        if self._pending_uploads:
+            try:
+                await asyncio.wait_for(
+                    asyncio.gather(*list(self._pending_uploads), return_exceptions=True),
+                    timeout=45.0,
+                )
+            except Exception as exc:
+                logger.warning("Timeout esperando envíos pendientes al cerrar turno: %s", exc)
 
         today = today_ccs_str()
         is_cutoff = datetime.now(CCS_TZ).hour == config.SESSION_CUTOFF_HOUR_CCS
@@ -328,7 +385,10 @@ class PaperTradingBot:
             self.risk.close_reason = "FIN_JORNADA_6AM"
 
         try:
-            await asyncio.to_thread(save_daily_state, today, self.risk.to_dict())
+            await asyncio.wait_for(
+                asyncio.to_thread(save_daily_state, today, self.risk.to_dict()),
+                timeout=30.0,
+            )
         except Exception as exc:
             logger.error("Error guardando estado final: %s", exc)
 
